@@ -68,7 +68,7 @@
 | `NODE_ENV` | `production` | продакшен-режим (слушает `0.0.0.0`, доверяет IP из заголовка прокси) |
 | `SERVE_SITE` | `false` | в продакшене сайт не раздаётся: он на GitHub Pages |
 | `ALLOWED_ORIGINS` | `https://msnails.eu,https://www.msnails.eu` | с каких сайтов браузер может обращаться к API; остальные получают 403 |
-| `ANTHROPIC_MODEL` | `claude-sonnet-5-5` | модель ассистента |
+| `ATHENA_MODEL` | `claude-haiku-5-5` | модель ассистента (дешёвая); `ATHENA_ADMIN_MODEL` — отдельная модель для помощника Марии; при 404 автооткат на Sonnet. Расход: `/agent/health` → `usage` |
 | `BOOKINGS_REPO` | `rustams060575-bot/ms-nails-bookings` | приватный репозиторий с записями |
 | `BOOKINGS_PATH`, `BOOKINGS_BRANCH` | `bookings.json`, `main` | файл и ветка |
 | `NODE_VERSION` | `22` | версия Node |

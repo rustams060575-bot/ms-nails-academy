@@ -30,8 +30,8 @@ services:
         value: "false"
       - key: ALLOWED_ORIGINS   # кому разрешено обращаться к API из браузера
         value: https://msnails.eu,https://www.msnails.eu
-      - key: ANTHROPIC_MODEL
-        value: claude-sonnet-5-5
+      - key: ATHENA_MODEL      # дешёвая Haiku по умолчанию; ATHENA_ADMIN_MODEL=claude-sonnet-5-5 при необходимости для помощника Марии
+        value: claude-haiku-5-5
       - key: BOOKINGS_REPO     # приватный репозиторий с bookings.json
         value: rustams060575-bot/ms-nails-bookings
       - key: BOOKINGS_PATH

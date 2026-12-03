@@ -11,7 +11,7 @@
 
 const fs = require('node:fs');
 
-const MAX_TURNS = 24;                 // последних реплик диалога в контексте (хранятся в памяти на сервере)
+const MAX_TURNS = 10;                 // последних реплик диалога в контексте (хранятся в памяти на сервере)
 
 function createAdminAssistant(cfg) {
   const S = cfg.schedule;
@@ -78,7 +78,7 @@ function createAdminAssistant(cfg) {
     return raw
       .replace('{{PRICES}}', function () { return cfg.prices(); })
       .replace('{{MARIA_PATTERNS}}', function () { return cfg.patterns ? cfg.patterns() : ''; })
-      .replace('{{TODAY}}', p.date).replace('{{WEEKDAY}}', wdName).replace('{{NOW}}', p.time)
+      .replace('{{TODAY}}', p.date).replace('{{WEEKDAY}}', wdName).replace('{{NOW}}', p.time.slice(0, 2) + ':00')
       .replace('{{ADMIN_MEMORY}}', function () { return memoryBlock(); })
       .replace('{{STUDIO}}', function () { return studio; })
       .replace('{{SOCIAL}}', function () { return social; });
@@ -212,7 +212,7 @@ function createAdminAssistant(cfg) {
     turnSeq++;
     const msgs = messages.slice();
     for (let step = 0; step < 6; step++) {
-      const res = await callClaude(system, msgs, { tools: TOOLS || false, maxTokens: 1800 });
+      const res = await callClaude(system, msgs, { tools: TOOLS || false, maxTokens: 1400, model: cfg.model });
       if (res.stop_reason !== 'tool_use') { return res; }
       msgs.push({ role: 'assistant', content: res.content });
       const results = [];

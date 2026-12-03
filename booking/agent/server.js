@@ -57,7 +57,12 @@ const PROD = ENV.NODE_ENV === 'production' || Boolean(ENV.RENDER);   // Render �
 const PORT = Number(ENV.PORT) || 8787;
 const HOST = ENV.HOST || (PROD ? '0.0.0.0' : '127.0.0.1');
 const API_KEY = ENV.ANTHROPIC_API_KEY || '';
-const MODEL = ENV.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
+/* Модель: по умолчанию дешёвая Haiku (ATHENA_MODEL переопределяет). Старая переменная ANTHROPIC_MODEL (Sonnet) намеренно не читается:
+   на Render она задана и держала дорогую модель. Если модель недоступна (404), один раз откатываемся на Sonnet. */
+let MODEL = ENV.ATHENA_MODEL || 'claude-haiku-5-5';
+const MODEL_FALLBACK = 'claude-sonnet-5-5';
+const ADMIN_MODEL = ENV.ATHENA_ADMIN_MODEL || '';   // например claude-sonnet-5-5, если Haiku не справляется с помощником Марии
+const USAGE = { since: new Date().toISOString(), calls: 0, input: 0, cache_read: 0, cache_write: 0, output: 0 };
 /* Сайт раздаётся только локально; в продакшене сайт живёт на GitHub Pages, а здесь — один API */
 const SERVE_SITE = ENV.SERVE_SITE ? ENV.SERVE_SITE === 'true' : !PROD;
 /* Сайты, которым разрешено обращаться к API из браузера (через запятую). Пусто = без ограничений (только для локалки) */
@@ -551,16 +556,28 @@ async function runTool(name, input, ctx) {
 
 async function callClaude(system, messages, opts) {
   opts = opts || {};
-  const body = { model: MODEL, max_tokens: opts.maxTokens || 1024, system: system, messages: messages };
+  const body = { model: opts.model || MODEL, max_tokens: opts.maxTokens || 1024, messages: messages,
+    system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }] };   // кэш промпта: повторное чтение стоит ~10% (шаги инструментов, соседние реплики)
   if (Array.isArray(opts.tools)) { body.tools = opts.tools; } else if (opts.tools !== false) { body.tools = TOOLS; }
-  const r = await fetch((process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com') + '/v1/messages', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-api-key': API_KEY, 'anthropic-version': '2023-06-01' },
-    body: JSON.stringify(body)
-  });
-  const j = await r.json().catch(function () { return {}; });
-  if (!r.ok) { throw new Error('Anthropic ' + r.status + ': ' + ((j.error && j.error.message) || 'error')); }
-  return j;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r = await fetch((process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com') + '/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': API_KEY, 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify(body)
+    });
+    const j = await r.json().catch(function () { return {}; });
+    if (r.status === 404 && body.model !== MODEL_FALLBACK && attempt === 0) {   // модель не найдена: откат на проверенную
+      console.error('[ИИ] модель ' + body.model + ' недоступна, откат на ' + MODEL_FALLBACK);
+      if (body.model === MODEL) { MODEL = MODEL_FALLBACK; }
+      body.model = MODEL_FALLBACK;
+      continue;
+    }
+    if (!r.ok) { throw new Error('Anthropic ' + r.status + ': ' + ((j.error && j.error.message) || 'error')); }
+    const u = j.usage || {};
+    USAGE.calls++; USAGE.input += u.input_tokens || 0; USAGE.output += u.output_tokens || 0;
+    USAGE.cache_read += u.cache_read_input_tokens || 0; USAGE.cache_write += u.cache_creation_input_tokens || 0;
+    return j;
+  }
 }
 
 /* Самопроверка для мониторинга: реальный минимальный вызов Anthropic + состояние Telegram-вебхука.
@@ -568,7 +585,7 @@ async function callClaude(system, messages, opts) {
 let healthCache = { at: 0, data: null };
 async function agentHealth() {
   if (healthCache.data && Date.now() - healthCache.at < 10 * 60 * 1000) { return healthCache.data; }
-  const out = { ok: true, ai: { ok: false, status: null }, telegram: null, at: new Date().toISOString() };
+  const out = { ok: true, ai: { ok: false, status: null, model: MODEL }, usage: USAGE, telegram: null, at: new Date().toISOString() };
   if (!API_KEY) { out.ai = { ok: false, status: 'no_key' }; } else {
     try {
       const r = await fetch((process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com') + '/v1/messages', {
@@ -576,7 +593,7 @@ async function agentHealth() {
         headers: { 'content-type': 'application/json', 'x-api-key': API_KEY, 'anthropic-version': '2023-06-01' },
         body: JSON.stringify({ model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] })
       });
-      out.ai = { ok: r.ok, status: r.status };
+      out.ai = { ok: r.ok, status: r.status, model: MODEL };
     } catch (e) { out.ai = { ok: false, status: 'unreachable' }; }
   }
   if (ENV.TELEGRAM_BOT_TOKEN) {
@@ -830,7 +847,7 @@ async function handler(req, res) {
       if (!text) { return send(res, 400, { error: 'bad_message' }); }
       MEM.touch(id, lang);
       const stored = await MEM.history(id);
-      const msgs = stored.slice(-29).map(function (m) { return { role: m.role, content: m.content }; });
+      const msgs = stored.slice(-16).map(function (m) { return { role: m.role, content: m.content }; });
       while (msgs.length && msgs[0].role !== 'user') { msgs.shift(); }
       msgs.push({ role: 'user', content: text });
       const out = API_KEY ? await chat(msgs, cleanContext(body.context), { clientId: id, lang: lang }) : await demoChat(msgs, lang);
@@ -919,7 +936,7 @@ async function handler(req, res) {
   META = createMeta({ token: ENV.META_ACCESS_TOKEN, igId: ENV.IG_BUSINESS_ID, pageId: ENV.FB_PAGE_ID, version: ENV.META_GRAPH_VERSION, baseUrl: ENV.META_BASE_URL, log: console.log });
   SUMM = createSummarizer({ callClaude: callClaude, stripPersonal: memoryLib.stripPersonal, log: console.log });
   ASSISTANT = createAdminAssistant({
-    schedule: S, state: BS, log: console.log, callClaude: callClaude, readBookings: readBookings, meta: META, apiKey: API_KEY, memory: MEM, summarizer: SUMM,
+    schedule: S, state: BS, log: console.log, model: ADMIN_MODEL || undefined, callClaude: callClaude, readBookings: readBookings, meta: META, apiKey: API_KEY, memory: MEM, summarizer: SUMM,
     promptFile: path.join(__dirname, 'ADMIN_ASSISTANT.md'),
     prices: loadPricesText, patterns: function () { return MEM ? MEM.promptPatterns('ru') : ''; }
   });
