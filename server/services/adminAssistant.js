@@ -122,6 +122,110 @@ function createAdminAssistant(cfg) {
     return null;
   }
 
+
+  /* ---------- управление расписанием (инструменты Claude) ----------
+     Изменения идут в два шага: schedule_propose (проверка + сводка, ничего не меняет) -> Мария подтверждает в чате -> schedule_apply.
+     Применить предложение в том же ходе, где оно создано, код не даёт: подтверждение должно прийти новым сообщением Марии. */
+  const state = cfg.state;
+  const pending = new Map();            // pending_id -> { action, args, turn, at }
+  let turnSeq = 0;
+  const TOOLS = state ? [
+    { name: 'schedule_view', description: 'Показать занятые и свободные интервалы по дням (рабочие часы минус клиентки, брони Treatwell и блокировки Марии). Всегда вызывай перед тем, как отвечать о занятости или менять расписание.',
+      input_schema: { type: 'object', properties: { from_date: { type: 'string', description: 'YYYY-MM-DD' }, to_date: { type: 'string', description: 'YYYY-MM-DD, по умолчанию = from_date; не более 14 дней' } }, required: ['from_date'] } },
+    { name: 'schedule_propose', description: 'Подготовить изменение расписания и проверить его (ничего не меняет). action: block (закрыть интервал или весь день), unblock (открыть блокировку), move (перенести блокировку). Вернёт pending_id, сводку и пересечения с записями. После этого покажи Марии сводку и спроси подтверждение.',
+      input_schema: { type: 'object', properties: {
+        action: { type: 'string', enum: ['block', 'unblock', 'move'] },
+        date: { type: 'string', description: 'YYYY-MM-DD (для block и move: новая дата)' },
+        start: { type: 'string', description: 'HH:MM, начало' }, end: { type: 'string', description: 'HH:MM, конец' },
+        all_day: { type: 'boolean', description: 'закрыть весь рабочий день (start/end не нужны)' },
+        block_id: { type: 'string', description: 'id блокировки из schedule_view (для unblock и move)' },
+        note: { type: 'string', description: 'причина/заметка, например «клиент в программе Марии»' } }, required: ['action'] } },
+    { name: 'schedule_apply', description: 'Применить ранее подготовленное изменение. Вызывай ТОЛЬКО после того, как Мария новым сообщением ясно подтвердила («да», «подтверждаю», «давай»). Нельзя вызывать в том же ответе, где ты сделала schedule_propose.',
+      input_schema: { type: 'object', properties: { pending_id: { type: 'string' } }, required: ['pending_id'] } }
+  ] : null;
+
+  const dm = function (b) { return wd(b.date) + ' ' + (b.start || b.time) + (b.end ? '–' + b.end : ''); };
+  function rangeOf(a) {
+    const hours = S.HOURS[S.weekday(a.date)];
+    if (a.all_day) { return hours ? { start: hours[0], end: hours[1] } : { error: 'day_closed' }; }
+    return { start: a.start, end: a.end };
+  }
+
+  async function runTool(name, a) {
+    a = a || {};
+    const today = S.athensParts().date;
+    if (name === 'schedule_view') {
+      const from = /^\d{4}-\d{2}-\d{2}$/.test(a.from_date || '') ? a.from_date : today;
+      let to = /^\d{4}-\d{2}-\d{2}$/.test(a.to_date || '') ? a.to_date : from;
+      if (to < from) { to = from; }
+      if (to > S.addDays(from, 13)) { to = S.addDays(from, 13); }
+      return { days: await state.dayReport(from, to) };
+    }
+    if (name === 'schedule_propose') {
+      const act = a.action;
+      if (act === 'block') {
+        const r = rangeOf(a);
+        if (r.error) { return { ok: false, error: r.error, hint: 'в этот день студия не работает' }; }
+        if (a.date < today) { return { ok: false, error: 'date_in_past' }; }
+        const dry = await state.addBlock(a.date, r.start, r.end, { dryRun: true, note: a.note });
+        if (!dry.ok) { return dry; }
+        if (dry.duplicate) { return { ok: true, already: true, message: 'Этот интервал уже закрыт', block: dry.block }; }
+        const id = 'p' + Math.random().toString(36).slice(2, 8);
+        pending.set(id, { action: 'block', args: { date: a.date, start: r.start, end: r.end, note: a.note || '' }, turn: turnSeq, at: Date.now() });
+        return { ok: true, pending_id: id, summary: 'Закрыть ' + wd(a.date) + ' ' + r.start + '–' + r.end + (a.note ? ' («' + a.note + '»)' : ''), overlaps_existing: dry.conflicts, next: 'покажи сводку Марии и жди подтверждения новым сообщением' };
+      }
+      if (act === 'unblock') {
+        const dry = await state.removeBlock(a.block_id, { dryRun: true });
+        if (!dry.ok) { return dry; }
+        const id = 'p' + Math.random().toString(36).slice(2, 8);
+        pending.set(id, { action: 'unblock', args: { block_id: a.block_id }, turn: turnSeq, at: Date.now() });
+        return { ok: true, pending_id: id, summary: 'Открыть (снять блокировку) ' + dm(dry.block), next: 'покажи сводку Марии и жди подтверждения новым сообщением' };
+      }
+      if (act === 'move') {
+        const r = rangeOf(a);
+        if (r.error) { return { ok: false, error: r.error }; }
+        const dry = await state.moveBlock(a.block_id, a.date, r.start, r.end, { dryRun: true });
+        if (!dry.ok) { return dry; }
+        const id = 'p' + Math.random().toString(36).slice(2, 8);
+        pending.set(id, { action: 'move', args: { block_id: a.block_id, date: a.date, start: r.start, end: r.end }, turn: turnSeq, at: Date.now() });
+        return { ok: true, pending_id: id, summary: 'Перенести блокировку ' + dm(dry.block) + ' на ' + wd(a.date) + ' ' + r.start + '–' + r.end, overlaps_existing: dry.conflicts, next: 'покажи сводку Марии и жди подтверждения новым сообщением' };
+      }
+      return { ok: false, error: 'bad_action' };
+    }
+    if (name === 'schedule_apply') {
+      const p = pending.get(a.pending_id);
+      if (!p || Date.now() - p.at > 30 * 60 * 1000) { pending.delete(a.pending_id); return { ok: false, error: 'pending_not_found_or_expired', hint: 'подготовь изменение заново' }; }
+      if (p.turn === turnSeq) { return { ok: false, error: 'needs_user_confirmation', hint: 'сначала покажи сводку Марии и дождись её подтверждения в следующем сообщении' }; }
+      pending.delete(a.pending_id);
+      let res;
+      if (p.action === 'block') { res = await state.addBlock(p.args.date, p.args.start, p.args.end, { note: p.args.note }); }
+      else if (p.action === 'unblock') { res = await state.removeBlock(p.args.block_id); }
+      else { res = await state.moveBlock(p.args.block_id, p.args.date, p.args.start, p.args.end); }
+      if (res.ok && cfg.log) { cfg.log('[Расписание] Мария через Афину: ' + p.action + ' ' + JSON.stringify(p.args)); }
+      return res;
+    }
+    return { error: 'unknown_tool' };
+  }
+
+  /* цикл с инструментами: Claude вызывает schedule_*, пока не даст текстовый ответ */
+  async function askWithTools(system, messages) {
+    turnSeq++;
+    const msgs = messages.slice();
+    for (let step = 0; step < 6; step++) {
+      const res = await callClaude(system, msgs, { tools: TOOLS || false, maxTokens: 1800 });
+      if (res.stop_reason !== 'tool_use') { return res; }
+      msgs.push({ role: 'assistant', content: res.content });
+      const results = [];
+      for (const b of res.content.filter(function (x) { return x.type === 'tool_use'; })) {
+        let out;
+        try { out = await runTool(b.name, b.input); } catch (e) { out = { ok: false, error: 'internal', detail: String(e.message).slice(0, 120) }; }
+        results.push({ type: 'tool_result', tool_use_id: b.id, content: JSON.stringify(out) });
+      }
+      msgs.push({ role: 'user', content: results });
+    }
+    return { content: [{ type: 'text', text: 'Не получилось завершить операцию с расписанием, ничего не изменено. Попробуйте ещё раз.' }] };
+  }
+
   /* ответить на сообщение Марии. Диалог один на студию и хранится на сервере: после перезапуска и через месяц Афина помнит контекст */
   async function reply(text) {
     const t = String(text).trim();
@@ -133,7 +237,7 @@ function createAdminAssistant(cfg) {
     const past = mem.adminState().msgs.slice(-MAX_TURNS).map(function (m) { return { role: m.role, content: m.content }; });
     while (past.length && past[0].role !== 'user') { past.shift(); }
     const messages = past.concat([{ role: 'user', content: t.slice(0, 4000) }]);
-    const res = await callClaude(await systemPrompt(), messages, { tools: false, maxTokens: 1800 });
+    const res = await askWithTools(await systemPrompt(), messages);
     const answer = res.content.filter(function (b) { return b.type === 'text'; }).map(function (b) { return b.text; }).join('\n').trim() || 'Не получилось сформулировать ответ, попробуйте переформулировать вопрос.';
     const dropped = mem.adminAppend([{ role: 'user', content: t }, { role: 'assistant', content: answer }]);
     if (dropped.length && cfg.summarizer) {   // вытесненные реплики сжимаются в сводку (в фоне)

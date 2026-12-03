@@ -552,7 +552,7 @@ async function runTool(name, input, ctx) {
 async function callClaude(system, messages, opts) {
   opts = opts || {};
   const body = { model: MODEL, max_tokens: opts.maxTokens || 1024, system: system, messages: messages };
-  if (opts.tools !== false) { body.tools = TOOLS; }
+  if (Array.isArray(opts.tools)) { body.tools = opts.tools; } else if (opts.tools !== false) { body.tools = TOOLS; }
   const r = await fetch((process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com') + '/v1/messages', {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-api-key': API_KEY, 'anthropic-version': '2023-06-01' },
@@ -919,7 +919,7 @@ async function handler(req, res) {
   META = createMeta({ token: ENV.META_ACCESS_TOKEN, igId: ENV.IG_BUSINESS_ID, pageId: ENV.FB_PAGE_ID, version: ENV.META_GRAPH_VERSION, baseUrl: ENV.META_BASE_URL, log: console.log });
   SUMM = createSummarizer({ callClaude: callClaude, stripPersonal: memoryLib.stripPersonal, log: console.log });
   ASSISTANT = createAdminAssistant({
-    schedule: S, callClaude: callClaude, readBookings: readBookings, meta: META, apiKey: API_KEY, memory: MEM, summarizer: SUMM,
+    schedule: S, state: BS, log: console.log, callClaude: callClaude, readBookings: readBookings, meta: META, apiKey: API_KEY, memory: MEM, summarizer: SUMM,
     promptFile: path.join(__dirname, 'ADMIN_ASSISTANT.md'),
     prices: loadPricesText, patterns: function () { return MEM ? MEM.promptPatterns('ru') : ''; }
   });

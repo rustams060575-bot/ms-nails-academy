@@ -30,7 +30,8 @@ const SOURCES = {
   'ai-agent': 'Сайт',
   treatwell: 'Treatwell',
   email: 'Email',
-  calendar: 'Календарь'
+  calendar: 'Календарь',
+  manual: 'Мария'
 };
 const EXTERNAL = ['treatwell', 'email', 'calendar'];
 const ALIASES = { 'сайт': 'site', 'календарь': 'calendar', 'google calendar': 'calendar', 'ical': 'calendar', 'ics': 'calendar', 'почта': 'email', 'e-mail': 'email' };
@@ -265,9 +266,98 @@ function createBookingState(opts) {
     await configUpdate(function (cfg) { result = fn(cfg); });
     return result;
   }
+
+  /* ---------- ручные блокировки Марии (через Афину в Telegram) ----------
+     Блокировка = запись { type:'block', source:'manual' } в том же списке, что читают сайт и клиентская Афина, поэтому слот исчезает везде сразу.
+     Всё идёт через update() (атомарно, с повтором при конфликте версии), повторной проверкой внутри мутации. Ничего не стирается: снятая блокировка получает status:'cancelled'. */
+  function blockRange(date, start, end) {
+    if (!isDate(date) || !isTime(start) || !isTime(end)) { return { error: 'bad_slot' }; }
+    const a = S.toMin(start), b = S.toMin(end);
+    if (b <= a) { return { error: 'bad_range' }; }
+    return { a: a, b: b };
+  }
+  const blockBrief = function (b) { return { id: b.id, date: b.date, start: b.time, end: S.fromMin(S.toMin(b.time) + lengthOf(b)), note: b.note || '' }; };
+
+  /* dryRun=true: только проверка, без записи (для подтверждения у Марии) */
+  async function addBlock(date, start, end, o) {
+    o = o || {};
+    const r = blockRange(date, start, end);
+    if (r.error) { return { ok: false, error: r.error }; }
+    const out = await update(function (list) {
+      const dup = list.find(function (x) { return x.type === 'block' && x.source === 'manual' && x.status !== 'cancelled' && x.date === date && x.time === start && lengthOf(x) === r.b - r.a; });
+      if (dup) { return { duplicate: true, block: dup, skipWrite: true }; }
+      const conflicts = overlapping(list, date, r.a, r.b).map(brief);
+      if (o.dryRun) { return { conflicts: conflicts, skipWrite: true }; }
+      const entry = { id: crypto.randomUUID(), type: 'block', source: 'manual', sourceLabel: labelOf('manual'), date: date, time: start, minutes: r.b - r.a,
+        name: 'Закрыто Марией', note: String(o.note || '').slice(0, 200), status: 'confirmed', createdAt: new Date().toISOString() };
+      list.push(entry);
+      list.sort(function (x, y) { return (x.date + x.time).localeCompare(y.date + y.time); });
+      return { block: entry, conflicts: conflicts };
+    }, 'manual block ' + date + ' ' + start + '-' + end);
+    if (out.duplicate) { return { ok: true, duplicate: true, block: blockBrief(out.block), conflicts: [] }; }
+    return { ok: true, dryRun: Boolean(o.dryRun), block: out.block ? blockBrief(out.block) : null, conflicts: out.conflicts || [] };
+  }
+
+  async function removeBlock(id, o) {
+    o = o || {};
+    const out = await update(function (list) {
+      const b = list.find(function (x) { return x.id === id; });
+      if (!b) { return { error: 'not_found', skipWrite: true }; }
+      if (b.type !== 'block' || b.source !== 'manual') { return { error: 'not_manual_block', skipWrite: true }; }
+      if (b.status === 'cancelled') { return { error: 'already_open', skipWrite: true }; }
+      if (o.dryRun) { return { block: b, skipWrite: true }; }
+      b.status = 'cancelled'; b.cancelledAt = new Date().toISOString();
+      return { block: b };
+    }, 'manual unblock ' + id);
+    if (out.error) { return { ok: false, error: out.error }; }
+    return { ok: true, dryRun: Boolean(o.dryRun), block: blockBrief(out.block) };
+  }
+
+  async function moveBlock(id, date, start, end, o) {
+    o = o || {};
+    const r = blockRange(date, start, end);
+    if (r.error) { return { ok: false, error: r.error }; }
+    const out = await update(function (list) {
+      const b = list.find(function (x) { return x.id === id; });
+      if (!b) { return { error: 'not_found', skipWrite: true }; }
+      if (b.type !== 'block' || b.source !== 'manual' || b.status === 'cancelled') { return { error: 'not_manual_block', skipWrite: true }; }
+      const conflicts = overlapping(list.filter(function (x) { return x.id !== id; }), date, r.a, r.b).map(brief);
+      if (o.dryRun) { return { block: b, conflicts: conflicts, skipWrite: true }; }
+      const from = blockBrief(b);
+      b.date = date; b.time = start; b.minutes = r.b - r.a; b.movedFrom = from.date + ' ' + from.start + '-' + from.end; b.movedAt = new Date().toISOString();
+      list.sort(function (x, y) { return (x.date + x.time).localeCompare(y.date + y.time); });
+      return { block: b, from: from, conflicts: conflicts };
+    }, 'manual move block ' + id);
+    if (out.error) { return { ok: false, error: out.error }; }
+    return { ok: true, dryRun: Boolean(o.dryRun), block: blockBrief(out.block), from: out.from || null, conflicts: out.conflicts || [] };
+  }
+
+  /* Занятые и свободные интервалы по дням (рабочие часы минус все неотменённые записи и блокировки) */
+  async function dayReport(fromDate, toDate) {
+    const list = await read();
+    const days = [];
+    for (let d = fromDate, i = 0; d <= toDate && i < 31; d = S.addDays(d, 1), i++) {
+      const hours = S.HOURS[S.weekday(d)];
+      const busy = list.filter(function (b) { return b.date === d && b.status !== 'cancelled'; })
+        .sort(function (x, y) { return x.time.localeCompare(y.time); })
+        .map(function (b) {
+          return { id: b.id, start: b.time, end: S.fromMin(S.toMin(b.time) + lengthOf(b)), kind: b.type === 'block' ? (b.source === 'manual' ? 'блок Марии' : 'внешняя бронь (' + labelOf(b.source) + ')') : 'клиентка',
+            who: b.name || '', service: b.serviceName || b.service || '', note: b.note || '', removable: b.type === 'block' && b.source === 'manual' };
+        });
+      const free = [];
+      if (hours) {
+        let cur = S.toMin(hours[0]); const close = S.toMin(hours[1]);
+        busy.forEach(function (b) { const bs = S.toMin(b.start), be = S.toMin(b.end) + S.BUFFER_MIN; if (bs > cur) { free.push([cur, Math.min(bs, close)]); } cur = Math.max(cur, be); });
+        if (cur < close) { free.push([cur, close]); }
+      }
+      days.push({ date: d, open: hours ? hours[0] + '–' + hours[1] : null, busy: busy, free: free.filter(function (f) { return f[1] > f[0]; }).map(function (f) { return S.fromMin(f[0]) + '–' + S.fromMin(f[1]); }) });
+    }
+    return days;
+  }
+
   async function adminChatId() { return String((await configRead()).admin_chat_id || ''); }
 
-  return { getConfig: getConfig, updateConfig: updateConfig, withConfig: withConfig, adminChatId: adminChatId, checkAvailability: checkAvailability, bookSlot: bookSlot, cancelExternal: cancelExternal, freeSlots: freeSlots, listBusy: listBusy, normalizeSource: normalizeSource, isExternal: isExternal, labelOf: labelOf };
+  return { getConfig: getConfig, updateConfig: updateConfig, withConfig: withConfig, adminChatId: adminChatId, checkAvailability: checkAvailability, bookSlot: bookSlot, cancelExternal: cancelExternal, freeSlots: freeSlots, listBusy: listBusy, addBlock: addBlock, removeBlock: removeBlock, moveBlock: moveBlock, dayReport: dayReport, normalizeSource: normalizeSource, isExternal: isExternal, labelOf: labelOf };
 }
 
 module.exports = { createBookingState: createBookingState, normalizeSource: normalizeSource, SOURCES: SOURCES, EXTERNAL: EXTERNAL };
