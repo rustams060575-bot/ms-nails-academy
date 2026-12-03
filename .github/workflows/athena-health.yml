@@ -1,0 +1,46 @@
+# Мониторинг Афины (раз в 3 часа): сервис жив, Anthropic отвечает, Telegram-вебхук в порядке.
+# Уведомление владельцу — штатное письмо GitHub о упавшем запуске, и только при переходе «норма → сбой»
+# (повторные сбои подряд письма не плодят). Раз в 3 часа, а не чаще, чтобы бесплатный Render не бодрствовал круглые сутки.
+name: Athena health
+
+on:
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: athena-health
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BASE: ${{ vars.ATHENA_URL || 'https://ms-nails-academy.onrender.com' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Probe
+        id: probe
+        run: |
+          set +e
+          code=000
+          for i in 1 2 3; do   # холодный старт бесплатного Render до ~60 с: даём до трёх попыток
+            code=$(curl -s -o health.json -m 90 -w '%{http_code}' "$BASE/agent/health")
+            [ "$code" = "200" ] || [ "$code" = "503" ] && break
+            sleep 20
+          done
+          echo "HTTP $code"; cat health.json 2>/dev/null; echo
+          if [ "$code" = "200" ]; then echo "state=ok" >> "$GITHUB_OUTPUT"; else echo "state=fail" >> "$GITHUB_OUTPUT"; fi
+      - name: Notify only on transition to failure
+        if: steps.probe.outputs.state == 'fail'
+        run: |
+          prev=$(gh run list -R "${{ github.repository }}" -w "Athena health" -L 5 --json conclusion,databaseId \
+                 --jq "[.[] | select(.databaseId != ${{ github.run_id }}) | select(.conclusion != \"\")][0].conclusion")
+          echo "previous run: ${prev:-none}"
+          echo "::error::ATHENA unhealthy (see Probe step). previous=${prev:-none}"
+          if [ "${prev:-success}" = "success" ]; then exit 1; fi   # красный запуск = письмо владельцу; повторные сбои — тихо

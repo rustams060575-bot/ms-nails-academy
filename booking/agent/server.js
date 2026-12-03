@@ -74,6 +74,7 @@ let SUMM;            // server/services/summarizer.js — сводки прош�
 let ASSISTANT;      // server/services/adminAssistant.js — Афина как бизнес- и SMM-помощник Марии
 let BS;             // server/bookingState.js — единый табель занятости (сайт + Treatwell/email/календарь)
 let EXT;            // server/routes/externalBooking.js — приёмник внешних броней
+let BOT_HOOK_ON = false;   // бот работает через webhook (устанавливается в main)
 let TGA;            // server/telegramAdmin.js — бот Афины: привязка Марии и уведомления ей
 let ADMINAUTH;      // server/routes/adminAuth.js — /api/admin/generate-link
 let MEM;            // постоянная память гостей и речевые паттерны Марии (memory.js)
@@ -562,6 +563,35 @@ async function callClaude(system, messages, opts) {
   return j;
 }
 
+/* Самопроверка для мониторинга: реальный минимальный вызов Anthropic + состояние Telegram-вебхука.
+   Кэш 10 минут (не тратит токены при частых опросах); наружу только статусы, без ключей и текста сообщений. */
+let healthCache = { at: 0, data: null };
+async function agentHealth() {
+  if (healthCache.data && Date.now() - healthCache.at < 10 * 60 * 1000) { return healthCache.data; }
+  const out = { ok: true, ai: { ok: false, status: null }, telegram: null, at: new Date().toISOString() };
+  if (!API_KEY) { out.ai = { ok: false, status: 'no_key' }; } else {
+    try {
+      const r = await fetch((process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com') + '/v1/messages', {
+        method: 'POST', signal: AbortSignal.timeout(20000),
+        headers: { 'content-type': 'application/json', 'x-api-key': API_KEY, 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify({ model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] })
+      });
+      out.ai = { ok: r.ok, status: r.status };
+    } catch (e) { out.ai = { ok: false, status: 'unreachable' }; }
+  }
+  if (ENV.TELEGRAM_BOT_TOKEN) {
+    try {
+      const j = await (await fetch('https://api.telegram.org/bot' + ENV.TELEGRAM_BOT_TOKEN + '/getWebhookInfo', { signal: AbortSignal.timeout(8000) })).json();
+      const w = j.result || {};
+      const errAge = w.last_error_date ? Math.round(Date.now() / 1000 - w.last_error_date) : null;
+      out.telegram = { ok: Boolean(j.ok) && (BOT_HOOK_ON ? Boolean(w.url) : true) && !(errAge !== null && errAge < 3600), mode: BOT_HOOK_ON ? 'webhook' : 'polling', pending: w.pending_update_count || 0, last_error_age_s: errAge, last_error: errAge !== null ? String(w.last_error_message || '').slice(0, 80) : null };
+    } catch (e) { out.telegram = { ok: false, mode: 'unknown', error: 'unreachable' }; }
+  }
+  out.ok = out.ai.ok && (!out.telegram || out.telegram.ok);
+  healthCache = { at: Date.now(), data: out };
+  return out;
+}
+
 async function chat(history, context, opts) {
   opts = opts || {};
   const ctx = { booking: null, clientId: opts.clientId || null, forgotten: false };
@@ -759,6 +789,9 @@ async function handler(req, res) {
   }
   try {
     if (req.method === 'OPTIONS') { res.writeHead(originOk ? 204 : 403); return res.end(); }
+    if (req.method === 'POST' && url.pathname === '/telegram/webhook' && BOT_HOOK_ON) {
+      return await TGA.handleWebhook(req, res, await readJson(req, 256 * 1024));
+    }
     if (req.method === 'GET' && (url.pathname === '/healthz' || (!SERVE_SITE && url.pathname === '/'))) {
       return send(res, 200, { ok: true, service: 'ms-nails-agent', mode: API_KEY ? 'claude' : 'demo', storage: ghStore ? 'github' : 'file', memory: MEM ? MEM.backendName : null, admin: Boolean(ADMIN_TOKEN), telegram: Boolean(ENV.TELEGRAM_BOT_TOKEN && ENV.TELEGRAM_CHAT_ID) });
     }
@@ -823,6 +856,10 @@ async function handler(req, res) {
     if (url.pathname.indexOf('/api/admin/') === 0 && await ADMINAUTH.handle(req, res, url, ip)) { return; }
     if (url.pathname.indexOf('/admin/api/') === 0) { return await adminApi(req, res, url, ip); }
     if (req.method === 'GET' && url.pathname === '/admin') { return await serveAdmin(res); }
+    if (req.method === 'GET' && url.pathname === '/agent/health') {
+      const h = await agentHealth();
+      return send(res, h.ok ? 200 : 503, h);
+    }
     if (req.method === 'GET' && url.pathname === '/agent/status') {
       return send(res, 200, { ok: true, demo: !API_KEY, model: API_KEY ? MODEL : null });
     }
@@ -936,7 +973,13 @@ async function handler(req, res) {
   ['SIGTERM', 'SIGINT'].forEach(function (sig) {
     process.on(sig, function () { MEM.flush().finally(function () { process.exit(0); }); setTimeout(function () { process.exit(0); }, 8000).unref(); });
   });
-  if (POLL_BOT) { await TGA.startPolling(); }   // бот принимает /start activate_…
+  /* Режим бота: на Render по умолчанию webhook (Telegram будит спящий бесплатный сервис); TELEGRAM_BOT_MODE=polling - откат на long polling */
+  const BOT_WEBHOOK = POLL_BOT && PROD && ENV.TELEGRAM_BOT_MODE !== 'polling' && Boolean(ENV.RENDER_EXTERNAL_URL || ENV.PUBLIC_URL);
+  if (POLL_BOT) {   // бот принимает /start activate_… и сообщения Марии
+    const hooked = BOT_WEBHOOK && await TGA.startWebhook(ENV.PUBLIC_URL || ENV.RENDER_EXTERNAL_URL).catch(function (e) { console.error('  [Telegram] webhook: ' + e.message); return false; });
+    BOT_HOOK_ON = Boolean(hooked);
+    if (!hooked) { await TGA.startPolling(); }
+  }
   let bound = '', activation = null;
   try {
     bound = await BS.adminChatId();

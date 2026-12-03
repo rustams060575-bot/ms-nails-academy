@@ -249,7 +249,48 @@ function createTelegramAdmin(cfg) {
     })();
   }
 
+  /* ---------- webhook (для бесплатного Render, который засыпает) ----------
+     Long polling не будит спящий сервис: сообщения Марии ждали в очереди Telegram и теряли актуальность.
+     Вебхук наоборот: Telegram сам стучится на публичный адрес, Render просыпается, Telegram повторяет доставку, пока не получит 200.
+     Секрет вебхука выводится из токена бота (отдельная переменная не нужна). */
+  const crypto = require('node:crypto');
+  const webhookSecret = token ? crypto.createHash('sha256').update('athena-webhook:' + token).digest('hex').slice(0, 48) : '';
+  const seen = new Set();
+  async function startWebhook(publicUrl) {
+    if (!token || !publicUrl) { return false; }
+    try {
+      const me = await (await fetch('https://api.telegram.org/bot' + token + '/getMe', { signal: AbortSignal.timeout(8000) })).json();
+      if (me.ok && me.result && me.result.username) { botUsername = me.result.username; }
+    } catch (e) { /* остаёмся с именем из настроек */ }
+    const url = String(publicUrl).replace(/\/+$/, '') + '/telegram/webhook';
+    const r = await fetch('https://api.telegram.org/bot' + token + '/setWebhook', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: url, secret_token: webhookSecret, allowed_updates: ['message', 'callback_query'], drop_pending_updates: false }),
+      signal: AbortSignal.timeout(10000)
+    });
+    const j = await r.json().catch(function () { return {}; });
+    if (!j.ok) { log('  [Telegram] setWebhook не удался: ' + (j.description || r.status) + ' — перехожу на long polling'); return false; }
+    log('  Telegram-бот:  @' + botUsername + ' · webhook (будит спящий сервис)');
+    return true;
+  }
+  /* Возвращает true, если запрос был вебхуком Telegram и обработан (ответ уже отправлен) */
+  async function handleWebhook(req, res, body) {
+    const given = String(req.headers['x-telegram-bot-api-secret-token'] || '');
+    const a = Buffer.from(given), b = Buffer.from(webhookSecret);
+    if (!webhookSecret || a.length !== b.length || !crypto.timingSafeEqual(a, b)) { res.writeHead(403); res.end(); return; }
+    res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{"ok":true}');   // сразу подтверждаем: Claude отвечает дольше таймаута Telegram
+    const id = body && body.update_id;
+    if (typeof id === 'number') {   // Telegram может повторить доставку: дубли не обрабатываем
+      if (seen.has(id)) { return; }
+      seen.add(id);
+      if (seen.size > 500) { seen.delete(seen.values().next().value); }
+    }
+    await handleUpdate(body).catch(function (e) { log('  [Telegram] обработка сообщения: ' + e.message); });
+  }
+
   return {
+    startWebhook: startWebhook,
+    handleWebhook: handleWebhook,
     generateActivation: generateActivation,
     sendAdminNotification: sendAdminNotification,
     handleUpdate: handleUpdate,
