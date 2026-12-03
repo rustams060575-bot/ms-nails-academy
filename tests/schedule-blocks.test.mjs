@@ -53,7 +53,8 @@ console.log('OK 5: блок Treatwell защищён от снятия чере�
 
 // 6. Афина: сценарий «закрой завтра с 12 до 14» с подтверждением; apply в тот же ход запрещён
 const script = []; let n = 0; const calls = [];
-const fake = async (sys, msgs, o) => { calls.push(o.tools && o.tools.length); return script[n++](msgs); };
+let lastSys = '';
+const fake = async (sys, msgs, o) => { lastSys = sys; calls.push(o.tools && o.tools.length); return script[n++](msgs); };
 const mem = { adminState: () => ({ notes: [], msgs: [], summary: '' }), adminAppend: () => [], adminSetSummary() {} };
 fs.writeFileSync(path.join(dir, 'p.md'), '{{TODAY}} {{WEEKDAY}} {{NOW}} {{PRICES}} {{MARIA_PATTERNS}} {{ADMIN_MEMORY}} {{STUDIO}} {{SOCIAL}}');
 const A = createAdminAssistant({ schedule: S, state: BS, callClaude: fake, readBookings: async () => [], meta: null, apiKey: 'k', memory: mem, promptFile: path.join(dir, 'p.md'), prices: () => '', log: () => {} });
@@ -70,4 +71,16 @@ script.push(() => tu('3', 'schedule_apply', { pending_id: pid }), m => { assert.
 assert.equal(await A.reply('да, подтверждаю'), 'Готово');
 assert(JSON.parse(fs.readFileSync(path.join(dir, 'b.json'))).some(x => x.source === 'manual' && x.date === tm && x.time === '12:00' && x.minutes === 120));
 console.log('OK 6: Афина: propose -> подтверждение Марии -> apply; в тот же ход apply отклонён; запись сохранена');
+// 7. Регрессия 3 дек: номер подготовки теряется между сообщениями; «да» должно применить без повторной подготовки
+const d2 = S.addDays(tm, 1); const d3 = S.weekday(d2) === 0 ? S.addDays(d2, 1) : d2;
+script.push(() => tu('5', 'schedule_propose', { action: 'block', date: d3, start: '15:00', end: '16:00' }),
+  () => tu('6', 'schedule_propose', { action: 'block', date: d3, start: '17:00', end: '21:00' }),
+  () => txt('Закрыть 15–16 и 17–21. Подтверждаете оба?'));
+await A.reply('закрой с 15 до 16 и с 17 до 21');
+script.push(m => { assert.match(lastSys, /Ожидают подтверждения/); assert.match(lastSys, /15:00–16:00/); return tu('7', 'schedule_apply', {}); },   // без pending_id
+  m => { const r = JSON.parse(m[m.length - 1].content[0].content); assert.equal(r.ok, true); assert.equal(r.applied.length, 2); return txt('Закрыла оба'); });
+assert.equal(await A.reply('Да подтверждаю оба'), 'Закрыла оба');
+const fin = JSON.parse(fs.readFileSync(path.join(dir, 'b.json'))).filter(x => x.source === 'manual' && x.date === d3 && x.status !== 'cancelled');
+assert.equal(fin.length, 2);
+console.log('OK 7: «да» в следующем сообщении применяет обе блокировки без номера подготовки (регрессия)');
 console.log('ВСЕ ТЕСТЫ ПРОЙДЕНЫ');

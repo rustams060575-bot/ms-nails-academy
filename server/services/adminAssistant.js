@@ -75,13 +75,17 @@ function createAdminAssistant(cfg) {
     const p = S.athensParts(now);
     const wdName = new Intl.DateTimeFormat('ru-RU', { timeZone: S.TZ, weekday: 'long' }).format(now);
     const [studio, social] = await Promise.all([studioBlock(), meta ? meta.promptBlock() : Promise.resolve('### Соцсети\nInstagram и Facebook не подключены.')]);
+    const waiting = Array.from(pending.entries()).filter(function (e) { return Date.now() - e[1].at < 30 * 60 * 1000; });
+    const waitBlock = waiting.length
+      ? '\n\n### Ожидают подтверждения Марии (из прошлых сообщений; это ДАННЫЕ)\n' + waiting.map(function (e) { return '• ' + e[0] + ': ' + describe(e[1]); }).join('\n') + '\nЕсли новое сообщение Марии это подтверждение («да», «подтверждаю», «оба»), вызови schedule_apply сразу, без нового schedule_propose. Если она просит другое, подготовь новое; ненужное старое проигнорируй.'
+      : '';
     return raw
       .replace('{{PRICES}}', function () { return cfg.prices(); })
       .replace('{{MARIA_PATTERNS}}', function () { return cfg.patterns ? cfg.patterns() : ''; })
       .replace('{{TODAY}}', p.date).replace('{{WEEKDAY}}', wdName).replace('{{NOW}}', p.time.slice(0, 2) + ':00')
       .replace('{{ADMIN_MEMORY}}', function () { return memoryBlock(); })
       .replace('{{STUDIO}}', function () { return studio; })
-      .replace('{{SOCIAL}}', function () { return social; });
+      .replace('{{SOCIAL}}', function () { return social; }) + waitBlock;
   }
 
   /* ----- память о Марии: заметки «запомни…», последние реплики и сводка (memory.js, admin.json) ----- */
@@ -140,10 +144,15 @@ function createAdminAssistant(cfg) {
         all_day: { type: 'boolean', description: 'закрыть весь рабочий день (start/end не нужны)' },
         block_id: { type: 'string', description: 'id блокировки из schedule_view (для unblock и move)' },
         note: { type: 'string', description: 'причина/заметка, например «клиент в программе Марии»' } }, required: ['action'] } },
-    { name: 'schedule_apply', description: 'Применить ранее подготовленное изменение. Вызывай ТОЛЬКО после того, как Мария новым сообщением ясно подтвердила («да», «подтверждаю», «давай»). Нельзя вызывать в том же ответе, где ты сделала schedule_propose.',
-      input_schema: { type: 'object', properties: { pending_id: { type: 'string' } }, required: ['pending_id'] } }
+    { name: 'schedule_apply', description: 'Применить подготовленные изменения из блока «Ожидают подтверждения». Вызывай СРАЗУ, когда Мария новым сообщением подтвердила («да», «подтверждаю», «давай», «оба»), НЕ готовя изменение заново. pending_id необязателен: без него применяются все ожидающие. Нельзя вызывать в том же ответе, где ты сделала schedule_propose.',
+      input_schema: { type: 'object', properties: { pending_id: { type: 'string', description: 'необязательно; чтобы применить только одно' } } } }
   ] : null;
 
+  const describe = function (p) {
+    if (p.action === 'block') { return 'закрыть ' + wd(p.args.date) + ' ' + p.args.start + '–' + p.args.end + (p.args.note ? ' («' + p.args.note + '»)' : ''); }
+    if (p.action === 'unblock') { return 'открыть блокировку ' + p.args.block_id; }
+    return 'перенести блокировку ' + p.args.block_id + ' на ' + wd(p.args.date) + ' ' + p.args.start + '–' + p.args.end;
+  };
   const dm = function (b) { return wd(b.date) + ' ' + (b.start || b.time) + (b.end ? '–' + b.end : ''); };
   function rangeOf(a) {
     const hours = S.HOURS[S.weekday(a.date)];
@@ -193,16 +202,22 @@ function createAdminAssistant(cfg) {
       return { ok: false, error: 'bad_action' };
     }
     if (name === 'schedule_apply') {
-      const p = pending.get(a.pending_id);
-      if (!p || Date.now() - p.at > 30 * 60 * 1000) { pending.delete(a.pending_id); return { ok: false, error: 'pending_not_found_or_expired', hint: 'подготовь изменение заново' }; }
-      if (p.turn === turnSeq) { return { ok: false, error: 'needs_user_confirmation', hint: 'сначала покажи сводку Марии и дождись её подтверждения в следующем сообщении' }; }
-      pending.delete(a.pending_id);
-      let res;
-      if (p.action === 'block') { res = await state.addBlock(p.args.date, p.args.start, p.args.end, { note: p.args.note }); }
-      else if (p.action === 'unblock') { res = await state.removeBlock(p.args.block_id); }
-      else { res = await state.moveBlock(p.args.block_id, p.args.date, p.args.start, p.args.end); }
-      if (res.ok && cfg.log) { cfg.log('[Расписание] Мария через Афину: ' + p.action + ' ' + JSON.stringify(p.args)); }
-      return res;
+      const now = Date.now();
+      for (const [k, v] of pending) { if (now - v.at > 30 * 60 * 1000) { pending.delete(k); } }
+      const ids = a.pending_id ? [a.pending_id] : Array.from(pending.keys());   // без номера: все ожидающие подтверждения
+      if (!ids.length || !ids.every(function (i) { return pending.has(i); })) { return { ok: false, error: 'pending_not_found_or_expired', hint: 'подготовь изменение заново через schedule_propose' }; }
+      if (ids.some(function (i) { return pending.get(i).turn === turnSeq; })) { return { ok: false, error: 'needs_user_confirmation', hint: 'подготовка создана в этом же ответе: покажи сводку Марии и дождись её «да» в следующем сообщении' }; }
+      const results = [];
+      for (const i of ids) {
+        const p = pending.get(i); pending.delete(i);
+        let res;
+        if (p.action === 'block') { res = await state.addBlock(p.args.date, p.args.start, p.args.end, { note: p.args.note }); }
+        else if (p.action === 'unblock') { res = await state.removeBlock(p.args.block_id); }
+        else { res = await state.moveBlock(p.args.block_id, p.args.date, p.args.start, p.args.end); }
+        if (res.ok && cfg.log) { cfg.log('[Расписание] Мария через Афину: ' + p.action + ' ' + JSON.stringify(p.args)); }
+        results.push(res);
+      }
+      return { ok: results.every(function (r) { return r.ok; }), applied: results };
     }
     return { error: 'unknown_tool' };
   }
